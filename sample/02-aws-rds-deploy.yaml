@@ -1,0 +1,29 @@
+apiVersion: kro.run/v1alpha1
+kind: KeycloakStack
+metadata:
+  name: keycloak-dev
+  namespace: default
+spec:
+  projectName: "dev"
+  environment: "dev"
+  keycloakMode: "start-dev"
+  keycloakReplicas: 1
+  kcProxy: ""  # Sin proxy para port-forward  
+  keycloakImage: "quay.io/keycloak/keycloak:latest"
+  keycloakAdminUser: "admin"
+  keycloakHostname: "keycloakrds.local"
+  postgresImage: "postgres:17"
+  postgresPassword: ""
+  localTest: false
+  rdsInstanceClass: "db.t3.micro"
+  rdsAllocatedStorage: 20
+  rdsEngineVersion: "17.6"
+  rdsDBName: "keycloak"
+  rdsUsername: "keycloak"
+  rdsManageMasterUserPassword: true 
+  rdsSubnetIDs:
+    - "subnet-0436a5657992422d2"  # us-east-1a - CAMBIAR
+    - "subnet-03fc372cafad1feec"  # us-east-1b - CAMBIAR
+  rdsVPCID: "vpc-0d7e4425ca4d23f89"  # CAMBIAR
+  rdsAllowedCIDRs:
+    - "0.0.0.0/0"  # CIDR de tu VPC

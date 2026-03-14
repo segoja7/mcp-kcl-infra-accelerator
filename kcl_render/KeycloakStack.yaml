@@ -1,0 +1,449 @@
+apiVersion: kro.run/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: keycloak-stack
+spec:
+  resources:
+  - id: postgresSecret
+    includeWhen:
+    - ${schema.spec.localTest}
+    template:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: postgres-secrets-${schema.spec.projectName}
+        namespace: default
+      stringData:
+        username: keycloak
+        password: ${schema.spec.postgresPassword}
+        endpoint: postgres-service
+        port: '5432'
+  - id: postgresDeployment
+    includeWhen:
+    - ${schema.spec.localTest}
+    template:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: postgres-${schema.spec.projectName}
+        namespace: default
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: postgres
+            project: ${schema.spec.projectName}
+        template:
+          metadata:
+            labels:
+              app: postgres
+              project: ${schema.spec.projectName}
+          spec:
+            containers:
+            - name: postgres
+              image: ${schema.spec.postgresImage}
+              ports:
+              - containerPort: 5432
+              env:
+              - name: POSTGRES_DB
+                value: keycloak
+              - name: POSTGRES_USER
+                value: keycloak
+              - name: POSTGRES_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: ${postgresSecret.metadata.name}
+                    key: password
+  - id: postgresService
+    includeWhen:
+    - ${schema.spec.localTest}
+    template:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: postgres-service
+        namespace: default
+      spec:
+        selector:
+          app: postgres
+          project: ${schema.spec.projectName}
+        ports:
+        - port: 5432
+          targetPort: 5432
+          protocol: TCP
+        type: ClusterIP
+  - id: rdsSubnetGroup
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${!has(schema.spec.rdsSubnetGroupName) || schema.spec.rdsSubnetGroupName == ''}
+    - ${size(schema.spec.rdsSubnetIDs) > 0}
+    template:
+      apiVersion: rds.services.k8s.aws/v1alpha1
+      kind: DBSubnetGroup
+      metadata:
+        name: keycloak-subnet-group-${schema.spec.projectName}
+        namespace: default
+      spec:
+        name: keycloak-subnet-group-${schema.spec.projectName}
+        description: Subnet group for Keycloak RDS
+        subnetIDs: ${schema.spec.rdsSubnetIDs}
+        tags:
+        - key: Name
+          value: keycloak-subnet-group-${schema.spec.projectName}
+        - key: Project
+          value: ${schema.spec.projectName}
+  - id: rdsSecurityGroup
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${!has(schema.spec.rdsSecurityGroupIDs) || size(schema.spec.rdsSecurityGroupIDs) == 0}
+    - ${has(schema.spec.rdsVPCID) && schema.spec.rdsVPCID != ''}
+    template:
+      apiVersion: ec2.services.k8s.aws/v1alpha1
+      kind: SecurityGroup
+      metadata:
+        name: keycloak-rds-sg-${schema.spec.projectName}
+        namespace: default
+      spec:
+        name: keycloak-rds-sg-${schema.spec.projectName}
+        description: Security group for Keycloak RDS
+        vpcID: ${schema.spec.rdsVPCID}
+        ingressRules:
+        - ipProtocol: tcp
+          fromPort: 5432
+          toPort: 5432
+          ipRanges: '${schema.spec.rdsAllowedCIDRs.map(cidr, {''cidrIP'': cidr})}'
+        tags:
+        - key: Name
+          value: keycloak-rds-sg-${schema.spec.projectName}
+        - key: Project
+          value: ${schema.spec.projectName}
+  - id: rdsPasswordSecret
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${!schema.spec.rdsManageMasterUserPassword}
+    - ${has(schema.spec.rdsPassword) && schema.spec.rdsPassword != ''}
+    - ${!has(schema.spec.rdsPasswordSecretName) || schema.spec.rdsPasswordSecretName == ''}
+    template:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: rds-password-temp-${schema.spec.projectName}
+        namespace: default
+      stringData:
+        password: ${schema.spec.rdsPassword}
+  - id: rdsInstance
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${!schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: rds.services.k8s.aws/v1alpha1
+      kind: DBInstance
+      metadata:
+        name: keycloak-rds-${schema.spec.projectName}
+        namespace: default
+      spec:
+        dbInstanceIdentifier: keycloak-rds-${schema.spec.projectName}
+        dbInstanceClass: ${schema.spec.rdsInstanceClass}
+        engine: postgres
+        engineVersion: ${schema.spec.rdsEngineVersion}
+        allocatedStorage: ${schema.spec.rdsAllocatedStorage}
+        dbName: ${schema.spec.rdsDBName}
+        masterUsername: ${schema.spec.rdsUsername}
+        masterUserPassword:
+          name: '${has(schema.spec.rdsPasswordSecretName) && schema.spec.rdsPasswordSecretName != '''' ? schema.spec.rdsPasswordSecretName : ''rds-password-temp-'' + schema.spec.projectName}'
+          key: ${schema.spec.rdsPasswordSecretKey}
+        dbSubnetGroupName: '${has(schema.spec.rdsSubnetGroupName) && schema.spec.rdsSubnetGroupName != '''' ? schema.spec.rdsSubnetGroupName : ''keycloak-subnet-group-'' + schema.spec.projectName}'
+        vpcSecurityGroupIDs: '${has(schema.spec.rdsSecurityGroupIDs) && size(schema.spec.rdsSecurityGroupIDs) > 0 ? schema.spec.rdsSecurityGroupIDs : [rdsSecurityGroup.status.id]}'
+        publiclyAccessible: true
+        storageEncrypted: true
+        backupRetentionPeriod: 0
+        tags:
+        - key: Name
+          value: keycloak-rds-${schema.spec.projectName}
+        - key: Project
+          value: ${schema.spec.projectName}
+  - id: rdsInstanceManaged
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: rds.services.k8s.aws/v1alpha1
+      kind: DBInstance
+      metadata:
+        name: keycloak-rds-${schema.spec.projectName}
+        namespace: default
+        annotations:
+          services.k8s.aws/export-field-path: status.masterUserSecret.secretARN
+      spec:
+        dbInstanceIdentifier: keycloak-rds-${schema.spec.projectName}
+        dbInstanceClass: ${schema.spec.rdsInstanceClass}
+        engine: postgres
+        engineVersion: ${schema.spec.rdsEngineVersion}
+        allocatedStorage: ${schema.spec.rdsAllocatedStorage}
+        dbName: ${schema.spec.rdsDBName}
+        masterUsername: ${schema.spec.rdsUsername}
+        manageMasterUserPassword: true
+        dbSubnetGroupName: '${has(schema.spec.rdsSubnetGroupName) && schema.spec.rdsSubnetGroupName != '''' ? schema.spec.rdsSubnetGroupName : ''keycloak-subnet-group-'' + schema.spec.projectName}'
+        vpcSecurityGroupIDs: '${has(schema.spec.rdsSecurityGroupIDs) && size(schema.spec.rdsSecurityGroupIDs) > 0 ? schema.spec.rdsSecurityGroupIDs : [rdsSecurityGroup.status.id]}'
+        publiclyAccessible: true
+        storageEncrypted: true
+        backupRetentionPeriod: 0
+        tags:
+        - key: Name
+          value: keycloak-rds-${schema.spec.projectName}
+        - key: Project
+          value: ${schema.spec.projectName}
+  - id: awsSecretStore
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: external-secrets.io/v1
+      kind: SecretStore
+      metadata:
+        name: aws-secretstore-${schema.spec.projectName}
+        namespace: default
+      spec:
+        provider:
+          aws:
+            service: SecretsManager
+            region: us-east-1
+            auth:
+              secretRef:
+                accessKeyIDSecretRef:
+                  name: aws-credentials
+                  key: AWS_ACCESS_KEY_ID
+                secretAccessKeySecretRef:
+                  name: aws-credentials
+                  key: AWS_SECRET_ACCESS_KEY
+                sessionTokenSecretRef:
+                  name: aws-credentials
+                  key: AWS_SESSION_TOKEN
+  - id: rdsPasswordSyncedSecret
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: rds-password-synced-${schema.spec.projectName}
+        namespace: default
+        annotations:
+          description: Password synced from AWS Secrets Manager by External Secrets Operator
+      type: Opaque
+  - id: rdsPasswordExternalSecret
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      metadata:
+        name: rds-password-sync-${schema.spec.projectName}
+        namespace: default
+      spec:
+        refreshInterval: '1h'
+        secretStoreRef:
+          name: aws-secretstore-${schema.spec.projectName}
+          kind: SecretStore
+        target:
+          name: rds-password-synced-${schema.spec.projectName}
+          creationPolicy: Owner
+          deletionPolicy: Retain
+        dataFrom:
+        - extract:
+            key: ${rdsInstanceManaged.status.masterUserSecret.secretARN}
+  - id: rdsSecret
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${!schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: rds-connection-${schema.spec.projectName}
+        namespace: default
+      stringData:
+        username: ${schema.spec.rdsUsername}
+        password: '${has(schema.spec.rdsPasswordSecretName) && schema.spec.rdsPasswordSecretName != '''' ? schema.spec.rdsPasswordSecretName : schema.spec.rdsPassword}'
+        endpoint: ${rdsInstance.status.endpoint.address}
+        port: ${string(rdsInstance.status.endpoint.port)}
+  - id: rdsSecretManaged
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: rds-connection-${schema.spec.projectName}
+        namespace: default
+      stringData:
+        username: ${schema.spec.rdsUsername}
+        password: see-rds-password-synced-secret
+        endpoint: ${rdsInstanceManaged.status.endpoint.address}
+        port: ${string(rdsInstanceManaged.status.endpoint.port)}
+  - id: rdsService
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${!schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: postgres-service
+        namespace: default
+      spec:
+        type: ExternalName
+        externalName: ${rdsInstance.status.endpoint.address}
+        ports:
+        - port: 5432
+          targetPort: 5432
+          protocol: TCP
+  - id: rdsServiceManaged
+    includeWhen:
+    - ${!schema.spec.localTest}
+    - ${schema.spec.rdsManageMasterUserPassword}
+    template:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: postgres-service
+        namespace: default
+      spec:
+        type: ExternalName
+        externalName: ${rdsInstanceManaged.status.endpoint.address}
+        ports:
+        - port: 5432
+          targetPort: 5432
+          protocol: TCP
+  - id: keycloakDeployment
+    template:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: keycloak-${schema.spec.projectName}
+        namespace: default
+      spec:
+        replicas: ${schema.spec.keycloakReplicas}
+        selector:
+          matchLabels:
+            app: keycloak
+            project: ${schema.spec.projectName}
+        template:
+          metadata:
+            labels:
+              app: keycloak
+              project: ${schema.spec.projectName}
+          spec:
+            containers:
+            - name: keycloak
+              image: ${schema.spec.keycloakImage}
+              args:
+              - ${schema.spec.keycloakMode}
+              ports:
+              - containerPort: 8080
+                name: http
+              resources:
+                requests:
+                  cpu: ${schema.spec.resourceRequestsCpu}
+                  memory: ${schema.spec.resourceRequestsMemory}
+                limits:
+                  cpu: ${schema.spec.resourceLimitsCpu}
+                  memory: ${schema.spec.resourceLimitsMemory}
+              livenessProbe:
+                httpGet:
+                  path: /health/live
+                  port: 9000
+                initialDelaySeconds: 60
+                periodSeconds: 10
+                timeoutSeconds: 5
+                failureThreshold: 3
+              readinessProbe:
+                httpGet:
+                  path: /health/ready
+                  port: 9000
+                initialDelaySeconds: 30
+                periodSeconds: 5
+                timeoutSeconds: 3
+                failureThreshold: 3
+              env:
+              - name: KEYCLOAK_ADMIN
+                value: ${schema.spec.keycloakAdminUser}
+              - name: KEYCLOAK_ADMIN_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: '${schema.spec.localTest ? ''postgres-secrets-'' + schema.spec.projectName : (schema.spec.rdsManageMasterUserPassword ? ''rds-password-synced-'' + schema.spec.projectName : (has(schema.spec.rdsPasswordSecretName) && schema.spec.rdsPasswordSecretName != '''' ? schema.spec.rdsPasswordSecretName : ''rds-connection-'' + schema.spec.projectName))}'
+                    key: '${schema.spec.localTest ? ''password'' : (schema.spec.rdsManageMasterUserPassword ? ''password'' : (has(schema.spec.rdsPasswordSecretName) && schema.spec.rdsPasswordSecretName != '''' ? schema.spec.rdsPasswordSecretKey : ''password''))}'
+              - name: KC_DB
+                value: postgres
+              - name: KC_DB_URL
+                value: jdbc:postgresql://postgres-service:5432/keycloak
+              - name: KC_DB_USERNAME
+                value: keycloak
+              - name: KC_DB_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: '${schema.spec.localTest ? ''postgres-secrets-'' + schema.spec.projectName : (schema.spec.rdsManageMasterUserPassword ? ''rds-password-synced-'' + schema.spec.projectName : (has(schema.spec.rdsPasswordSecretName) && schema.spec.rdsPasswordSecretName != '''' ? schema.spec.rdsPasswordSecretName : ''rds-connection-'' + schema.spec.projectName))}'
+                    key: '${schema.spec.localTest ? ''password'' : (schema.spec.rdsManageMasterUserPassword ? ''password'' : (has(schema.spec.rdsPasswordSecretName) && schema.spec.rdsPasswordSecretName != '''' ? schema.spec.rdsPasswordSecretKey : ''password''))}'
+              - name: KC_HOSTNAME
+                value: ${schema.spec.keycloakHostname}
+              - name: KC_PROXY
+                value: ${schema.spec.kcProxy}
+              - name: KC_HTTP_ENABLED
+                value: ${string(schema.spec.kcHttpEnabled)}
+              - name: KC_HEALTH_ENABLED
+                value: 'true'
+  - id: keycloakService
+    template:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: keycloak-service-${schema.spec.projectName}
+        namespace: default
+      spec:
+        selector:
+          app: keycloak
+          project: ${schema.spec.projectName}
+        ports:
+        - port: 8080
+          targetPort: 8080
+          protocol: TCP
+        type: ClusterIP
+  schema:
+    apiVersion: v1alpha1
+    group: kro.run
+    kind: KeycloakStack
+    spec:
+      projectName: string | default=demo
+      environment: string | default=dev
+      keycloakMode: 'string | default="start-dev" '
+      keycloakReplicas: integer | default=1
+      keycloakImage: 'string | default="quay.io/keycloak/keycloak:latest" '
+      keycloakAdminUser: string | default=admin
+      keycloakHostname: string | required=true
+      certificateSecretName: string
+      postgresImage: 'string | default="postgres:15" '
+      postgresPassword: string | required=true
+      kcProxy: 'string | default="" '
+      kcHttpEnabled: boolean | default=true
+      resourceRequestsCpu: 'string | default="500m" '
+      resourceRequestsMemory: 'string | default="1Gi" '
+      resourceLimitsCpu: 'string | default="2000m" '
+      resourceLimitsMemory: 'string | default="2Gi" '
+      localTest: boolean | required=true
+      rdsInstanceClass: 'string | default="db.t3.micro" '
+      rdsAllocatedStorage: integer | default=20
+      rdsEngineVersion: 'string | default="15" '
+      rdsDBName: 'string | default="keycloak" '
+      rdsUsername: 'string | default="keycloak" '
+      rdsPassword: string
+      rdsPasswordSecretName: string
+      rdsPasswordSecretKey: 'string | default="password" '
+      rdsManageMasterUserPassword: boolean | default=false
+      rdsSubnetGroupName: string
+      rdsSubnetIDs: '[]string'
+      rdsVPCID: string
+      rdsSecurityGroupIDs: '[]string'
+      rdsAllowedCIDRs: '[]string'

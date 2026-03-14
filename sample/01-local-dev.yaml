@@ -1,0 +1,23 @@
+apiVersion: kro.run/v1alpha1
+kind: KeycloakStack
+metadata:
+  name: keycloak-local
+  namespace: default
+spec:
+  projectName: "local-dev"
+  environment: "dev"
+  
+  # Keycloak
+  keycloakMode: "start-dev"
+  keycloakReplicas: 1
+  keycloakImage: "quay.io/keycloak/keycloak:latest"
+  keycloakAdminUser: "admin"
+  keycloakHostname: "keycloak.local"
+  kcProxy: ""  # Sin proxy para desarrollo local
+  
+  # PostgreSQL Local
+  postgresImage: "postgres:15"
+  postgresPassword: "dev-password-123"
+  
+  # Modo local
+  localTest: true
